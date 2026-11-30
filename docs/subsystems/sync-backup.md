@@ -290,8 +290,12 @@ local conversations. The CLI equivalent is `magpie webdav set sessions=yes`.
 On a two-way WebDAV device, **Sync sessions now** on the **Session sync** row starts an immediate sync of readable local sessions. The CLI equivalent is `magpie webdav sessions sync`. The result counts
 uploaded and skipped files, including the manifest. An interrupted session
 sync resumes the prepared local snapshot on the next run and skips objects
-already uploaded to the same backup. New local changes are captured on a
-subsequent run. An accepted batch upload can continue if Settings is closed or
+already uploaded to the same backup. During steady-state sync, unchanged
+committed sessions that already have local strong receipts (or were uploaded by
+another device) are skipped without per-thread WebDAV `PROPFIND`/`GET` probes;
+pass `--verify` (`VerifyRemote`) to probe and repair all unchanged remote
+objects on demand. New local changes are captured on a subsequent run. An
+accepted batch upload can continue if Settings is closed or
 reloaded. Session transfers allow five minutes without transfer progress and
 two minutes for WebDAV metadata requests. Scheduled session sync has a
 separate six-hour budget and can resume if interrupted. For mutable native Codex

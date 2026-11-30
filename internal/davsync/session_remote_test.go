@@ -396,7 +396,7 @@ func TestSessionBatchSkipAndLocalChangeSync(t *testing.T) {
 	davSrv.files[remoteFile] = orig[:10]
 	davSrv.mu.Unlock()
 
-	repaired, err := RunSessionBatch(ctx, SessionBatchRequest{All: true})
+	repaired, err := RunSessionBatch(ctx, SessionBatchRequest{All: true, VerifyRemote: true})
 	if err != nil || repaired.Uploaded != 1 || repaired.Skipped != 3 {
 		t.Fatalf("truncated repair = %+v, %v", repaired, err)
 	}

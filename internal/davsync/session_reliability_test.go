@@ -109,7 +109,11 @@ func TestSessionJobLostReplyAndStrongReceipts(t *testing.T) {
 	if puts != 2 {
 		t.Fatalf("lost acknowledgement caused %d PUTs", puts)
 	}
-	updated, err := SyncLocalSessions(context.Background())
+	steady, err := SyncLocalSessions(context.Background())
+	if err != nil || !steady.Remote || steady.Uploaded != 0 || steady.Skipped != 2 {
+		t.Fatalf("steady sync should trust local receipt: %+v, %v", steady, err)
+	}
+	updated, err := RunSessionBatch(context.Background(), SessionBatchRequest{All: true, VerifyRemote: true})
 	if err != nil || !updated.Remote || updated.Uploaded != 1 {
 		t.Fatalf("same-size substitution: %+v, %v", updated, err)
 	}
