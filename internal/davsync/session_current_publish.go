@@ -61,12 +61,13 @@ type currentChange struct {
 	Mark   string
 }
 type currentPlan struct {
-	Checks     map[string]string
-	Changes    map[string]currentChange
-	Failed     []sessions.BatchFailure
-	Duplicates int  `json:",omitempty"`
-	Unified    bool `json:",omitempty"`
-	Compact    bool `json:",omitempty"`
+	Checks       map[string]string
+	Changes      map[string]currentChange
+	Failed       []sessions.BatchFailure
+	Duplicates   int  `json:",omitempty"`
+	Unified      bool `json:",omitempty"`
+	Compact      bool `json:",omitempty"`
+	VerifyRemote bool `json:",omitempty"`
 }
 
 func (s batchStore) checkpoint() string { return filepath.Join(s.localRoot, "marks.json") }
@@ -158,7 +159,7 @@ func rewritesOwnSession(candidate, old currentThread) bool {
 
 func (s batchStore) prepareUnified(ctx context.Context, head sessionLibrary, req SessionBatchRequest, extra []sessions.BatchConversation) (currentPlan, error) {
 	headIdx, compacted := indexLibrary(head)
-	plan := currentPlan{Changes: map[string]currentChange{}, Checks: map[string]string{}, Unified: true, Compact: compacted}
+	plan := currentPlan{Changes: map[string]currentChange{}, Checks: map[string]string{}, Unified: true, Compact: compacted, VerifyRemote: req.VerifyRemote}
 	origin, err := sessionDeviceID()
 	if err != nil {
 		return plan, err
@@ -323,21 +324,67 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 	if err != nil {
 		return r, err
 	}
-	check := maps.Clone(plan.Changes)
-	for key, rev := range plan.Checks {
-		if t, ok := initial.Threads[key]; ok && t.Revision == rev {
-			check[key] = currentChange{Base: rev, Thread: t}
-		}
-	}
 	type storedObject struct {
 		batchObject
 		collection string
+	}
+	changedObjects := map[storedObject]bool{}
+	for _, ch := range plan.Changes {
+		for _, p := range ch.Thread.Pieces {
+			for _, o := range p.objects() {
+				changedObjects[storedObject{o, p.Collection}] = true
+			}
+		}
+	}
+	verified := map[storedObject]bool{}
+	check := maps.Clone(plan.Changes)
+	for _, key := range slices.Sorted(maps.Keys(plan.Checks)) {
+		rev := plan.Checks[key]
+		t, ok := initial.Threads[key]
+		if !ok || t.Revision != rev {
+			continue
+		}
+		if plan.VerifyRemote {
+			check[key] = currentChange{Base: rev, Thread: t}
+			continue
+		}
+		needsRemote := false
+		for _, p := range t.Pieces {
+			pieceStore := s.inThread(p.Collection)
+			for _, o := range p.objects() {
+				stored := storedObject{o, p.Collection}
+				if changedObjects[stored] {
+					needsRemote = true
+					continue
+				}
+				if verified[stored] {
+					continue
+				}
+				if pieceStore.hasReceipt(o.kind, o.id) {
+					verified[stored] = true
+					r.Skipped++
+					continue
+				}
+				if _, statErr := os.Stat(s.filename(o.kind, o.id)); errors.Is(statErr, fs.ErrNotExist) {
+					verified[stored] = true
+					r.Skipped++
+					continue
+				}
+				needsRemote = true
+			}
+		}
+		if needsRemote {
+			check[key] = currentChange{Base: rev, Thread: t}
+		}
 	}
 	objects := map[storedObject]bool{}
 	for _, ch := range check {
 		for _, p := range ch.Thread.Pieces {
 			for _, o := range p.objects() {
-				objects[storedObject{o, p.Collection}] = true
+				stored := storedObject{o, p.Collection}
+				if !verified[stored] {
+					objects[stored] = true
+				}
 			}
 		}
 	}
@@ -348,7 +395,6 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 		}
 	}
 	updateSessionActivity(ctx, func(a *SessionActivity) { a.Phase = "uploading"; a.Count = len(objects) + 1; a.Total = total })
-	verified := map[storedObject]bool{}
 	type remoteCollection struct {
 		sizes map[string]remoteSessionFile
 		ready bool
@@ -369,6 +415,11 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 				info, e := os.Stat(s.filename(o.kind, o.id))
 				// An existing prefix from another device may only be on DAV.
 				if errors.Is(e, fs.ErrNotExist) {
+					if !plan.VerifyRemote && pieceStore.hasReceipt(o.kind, o.id) {
+						verified[stored] = true
+						r.Skipped++
+						continue
+					}
 					e = pieceStore.verifyRemote(ctx, o.kind, o.id)
 					if e != nil {
 						return r, e

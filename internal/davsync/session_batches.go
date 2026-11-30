@@ -42,13 +42,14 @@ func (b *batchGzipBuffer) Write(p []byte) (int, error) {
 }
 
 type SessionBatchRequest struct {
-	Current bool                   `json:"current,omitempty"`
-	Sources []sessions.BatchSource `json:"sources"`
-	All     bool                   `json:"all"`
-	Entry   string                 `json:"entry,omitempty"`
-	Backups []string               `json:"backups"`
-	Targets []string               `json:"targets"`
-	Cwd     string                 `json:"cwd"`
+	Current      bool                   `json:"current,omitempty"`
+	Sources      []sessions.BatchSource `json:"sources"`
+	All          bool                   `json:"all"`
+	VerifyRemote bool                   `json:"verifyRemote,omitempty"`
+	Entry        string                 `json:"entry,omitempty"`
+	Backups      []string               `json:"backups"`
+	Targets      []string               `json:"targets"`
+	Cwd          string                 `json:"cwd"`
 }
 
 type SessionBatchResult struct {
@@ -483,6 +484,11 @@ func (s batchStore) receiptFile(kind, id string) string {
 		return filepath.Join(s.localRoot, "verified", key)
 	}
 	return filepath.Join(settings.Dir(), batchDir, s.batchID, ".verified", key)
+}
+
+func (s batchStore) hasReceipt(kind, id string) bool {
+	info, err := os.Stat(s.receiptFile(kind, id))
+	return err == nil && info.Size() > 0
 }
 
 func (s batchStore) receiptMatches(ctx context.Context, kind, id string, size int64, listedTag string) (bool, error) {
