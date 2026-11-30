@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -97,7 +99,12 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		}
 		settled := managed && (saved.Fingerprint == fingerprint || saved.NextFingerprint == fingerprint)
 		if !settled && (old.fingerprint != fingerprint || c.Last.Before(old.Last)) {
-			return result, false, errors.New("the imported session has local changes; sync them before applying another revision")
+			if batchPartsExtend(current.Parts, c.Parts) || batchPartsExtend(current.Parts, projected.Parts) {
+				return result, true, nil
+			}
+			if !batchPartsExtend(c.Parts, current.Parts) && !batchPartsExtend(projected.Parts, current.Parts) {
+				return result, false, fmt.Errorf("session %s has conflicting local changes; sync them before applying another revision", id)
+			}
 		}
 		if managed {
 			saved.Fingerprint, saved.NextFingerprint = fingerprint, next.Fingerprint
@@ -145,4 +152,8 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		next.Fingerprint = written.Fingerprint()
 	}
 	return result, false, saveBatchImportReceipt(save, next)
+}
+
+func batchPartsExtend(parts, prefix []Part) bool {
+	return len(prefix) > 0 && len(parts) >= len(prefix) && slices.Equal(parts[:len(prefix)], prefix)
 }

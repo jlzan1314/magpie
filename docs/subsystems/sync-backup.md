@@ -344,6 +344,18 @@ and existing matched sessions keep their project directory when available.
 An individual CLI batch import supports an explicit project override.
 The backup picker can still restore earlier snapshots.
 
+When the local-change guard would reject an incoming revision, a transcript
+that is already the local conversation's prefix is skipped without marking
+the local continuation as uploaded. An incoming transcript containing the
+entire local conversation can advance it even when its activity time is older.
+Both comparisons accept the original portable parts or their native text
+projection. A conflicting rewrite still fails the local-change guard and names
+the destination session ID. Rewrites already accepted by the guard retain their
+existing behavior, including intentional truncation.
+`TestBatchApplyLocalContinuation` covers these cases for Codex and Claude Code.
+`TestSessionImportKeepsNativeContinuationForNextUpload` verifies that a skipped
+Codex continuation reaches WebDAV on the next upload without a duplicate import.
+
 ```sh
 magpie webdav sessions list
 magpie webdav sessions backups
