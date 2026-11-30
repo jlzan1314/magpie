@@ -260,9 +260,12 @@ The destination selection is saved on this device.
 
 The shared backup uses the normalized session title and original creation
 time as its identity across agents and devices. Copies with the same identity
-share one record. The latest activity wins. Equal activity times favor the
-longer history, then a stable fingerprint. A revised transcript from the
-same native source can replace its prior revision at the same activity time.
+or the same native agent source ID or content fingerprint share one record,
+and existing duplicates in the catalog are compacted automatically. The
+largest transcript content size wins (falling back to message count for
+legacy entries without a recorded size), then the latest activity time, then
+a stable fingerprint. A revised transcript from the same native source can
+replace its prior revision at or after its previous activity time.
 Sessions without a title or creation time use their device and native source
 identity. Applying the merged result reuses the matching target session ID
 and retains its original creation time. An unchanged import is skipped
@@ -276,8 +279,11 @@ The shared encrypted catalog commits the revision after the pieces are
 verified. Concurrent writers use WebDAV conditional requests with strong
 ETags. An interrupted upload leaves the previous committed revision readable.
 The first write of an upgraded client consolidates legacy device manifests
-and copies the live pieces into their per-session directories. Older backups
-remain available through **Recoverable backups**.
+and copies the live pieces into their per-session directories. Superseded
+session directories are removed on commit, and stale unreferenced thread
+directories, legacy device manifests, and legacy flat files are pruned
+concurrently after a grace period without scanning on every steady-state
+sync. Older backups remain available through **Recoverable backups**.
 
 The **Sync readable sessions** setting enables periodic backup of readable
 local conversations. The CLI equivalent is `magpie webdav set sessions=yes`.

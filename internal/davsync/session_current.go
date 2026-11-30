@@ -2,6 +2,7 @@ package davsync
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -40,6 +41,7 @@ type currentThread struct {
 	Revision    string                     `json:"revision"`
 	Fingerprint string                     `json:"fingerprint"`
 	Count       int                        `json:"count"`
+	Size        int64                      `json:"size,omitempty"`
 	Pieces      []currentPiece             `json:"pieces"`
 }
 
@@ -49,6 +51,237 @@ func (t currentThread) identity() string {
 		key = batchDigest([]byte(batchDigest([]byte(t.Origin)) + key))
 	}
 	return key
+}
+
+func partsSize(parts []sessions.Part) int64 {
+	var total int64
+	for _, p := range parts {
+		total += int64(len(p.Role) + len(p.Kind) + len(p.Name) + len(p.Text) + len(p.Model))
+	}
+	return total
+}
+
+func compareCurrentThread(a, b currentThread, useSize bool) int {
+	if a.Revision == b.Revision {
+		return 0
+	}
+	if a.Revision == "" {
+		return -1
+	}
+	if b.Revision == "" {
+		return 1
+	}
+	if useSize {
+		if order := cmp.Compare(a.Size, b.Size); order != 0 {
+			return order
+		}
+	}
+	if order := cmp.Compare(a.Count, b.Count); order != 0 {
+		return order
+	}
+	if order := a.Meta.Last.Compare(b.Meta.Last); order != 0 {
+		return order
+	}
+	if order := strings.Compare(a.Fingerprint, b.Fingerprint); order != 0 {
+		return order
+	}
+	if a.Meta.HasSyncName() != b.Meta.HasSyncName() {
+		if a.Meta.HasSyncName() {
+			return 1
+		}
+		return -1
+	}
+	if !a.Meta.Start.IsZero() && !b.Meta.Start.IsZero() {
+		if order := a.Meta.Start.Compare(b.Meta.Start); order != 0 {
+			return -order
+		}
+	} else if !a.Meta.Start.IsZero() {
+		return 1
+	} else if !b.Meta.Start.IsZero() {
+		return -1
+	}
+	return strings.Compare(a.Revision, b.Revision)
+}
+
+func preferCurrentThread(candidate, old currentThread) bool {
+	return compareCurrentThread(candidate, old, candidate.Size > 0 && old.Size > 0) > 0
+}
+
+func nativeSourceKey(ref sessions.BatchSource) sessions.BatchSource {
+	return sessions.BatchSource{Agent: ref.Agent, ID: ref.ID}
+}
+
+func threadsShareNativeSource(a, b currentThread) bool {
+	for _, sa := range a.Meta.Sources {
+		if sa.Agent == "" || sa.ID == "" {
+			continue
+		}
+		ka := nativeSourceKey(sa)
+		for _, sb := range b.Meta.Sources {
+			if sb.Agent != "" && sb.ID != "" && nativeSourceKey(sb) == ka {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type threadIndex struct {
+	threads map[string]currentThread
+	bySrc   map[sessions.BatchSource]string
+	byFP    map[string]string
+}
+
+func newThreadIndex(capacity int) *threadIndex {
+	return &threadIndex{
+		threads: make(map[string]currentThread, capacity),
+		bySrc:   make(map[sessions.BatchSource]string, capacity),
+		byFP:    make(map[string]string, capacity),
+	}
+}
+
+func (idx *threadIndex) insert(key string, t currentThread) {
+	if _, exists := idx.threads[key]; exists {
+		idx.remove(key)
+	}
+	idx.threads[key] = t
+	for _, ref := range t.Meta.Sources {
+		if ref.Agent != "" && ref.ID != "" {
+			idx.bySrc[nativeSourceKey(ref)] = key
+		}
+	}
+	if t.Fingerprint != "" {
+		idx.byFP[t.Fingerprint] = key
+	}
+}
+
+func (idx *threadIndex) remove(key string) {
+	t, exists := idx.threads[key]
+	if !exists {
+		return
+	}
+	delete(idx.threads, key)
+	for _, ref := range t.Meta.Sources {
+		if ref.Agent != "" && ref.ID != "" {
+			src := nativeSourceKey(ref)
+			if idx.bySrc[src] == key {
+				delete(idx.bySrc, src)
+			}
+		}
+	}
+	if t.Fingerprint != "" && idx.byFP[t.Fingerprint] == key {
+		delete(idx.byFP, t.Fingerprint)
+	}
+}
+
+func (idx *threadIndex) replace(matched []string, key string, t currentThread) {
+	for _, mk := range matched {
+		idx.remove(mk)
+	}
+	idx.insert(key, t)
+}
+
+func (idx *threadIndex) matchKeys(dst []string, key string, t currentThread) []string {
+	add := func(k string) {
+		if k != "" && !slices.Contains(dst, k) {
+			dst = append(dst, k)
+		}
+	}
+	if _, ok := idx.threads[key]; ok {
+		add(key)
+	}
+	if id := t.identity(); id != key {
+		if _, ok := idx.threads[id]; ok {
+			add(id)
+		}
+	}
+	for _, ref := range t.Meta.Sources {
+		if ref.Agent != "" && ref.ID != "" {
+			add(idx.bySrc[nativeSourceKey(ref)])
+		}
+	}
+	if t.Fingerprint != "" {
+		add(idx.byFP[t.Fingerprint])
+	}
+	return dst
+}
+
+func (idx *threadIndex) best(keys []string) (string, currentThread) {
+	useSize := len(keys) > 0
+	for _, k := range keys {
+		if idx.threads[k].Size <= 0 {
+			useSize = false
+			break
+		}
+	}
+	return idx.bestWith(keys, useSize)
+}
+
+func (idx *threadIndex) bestWith(keys []string, useSize bool) (string, currentThread) {
+	var bestKey string
+	var bestThread currentThread
+	for _, key := range keys {
+		t := idx.threads[key]
+		if bestKey == "" || compareCurrentThread(t, bestThread, useSize) > 0 {
+			bestKey, bestThread = key, t
+		}
+	}
+	return bestKey, bestThread
+}
+
+func (idx *threadIndex) merge(t currentThread) (string, bool) {
+	var buf [4]string
+	targetKey := t.identity()
+	matched := idx.matchKeys(buf[:0], targetKey, t)
+	if len(matched) == 0 {
+		idx.insert(targetKey, t)
+		return targetKey, true
+	}
+	useSize := t.Size > 0
+	for _, k := range matched {
+		if idx.threads[k].Size <= 0 {
+			useSize = false
+			break
+		}
+	}
+	bestKey, best := idx.bestWith(matched, useSize)
+	if compareCurrentThread(t, best, useSize) > 0 {
+		idx.replace(matched, targetKey, t)
+		return targetKey, true
+	}
+	if len(matched) == 1 && bestKey == best.identity() {
+		return bestKey, false
+	}
+	winKey := best.identity()
+	idx.replace(matched, winKey, best)
+	return winKey, true
+}
+
+func indexLibrary(head sessionLibrary) (*threadIndex, bool) {
+	idx := newThreadIndex(len(head.Threads))
+	changed := false
+	for _, key := range slices.Sorted(maps.Keys(head.Threads)) {
+		winKey, merged := idx.merge(head.Threads[key])
+		if !merged || winKey != key {
+			changed = true
+		}
+	}
+	if len(idx.threads) != len(head.Threads) {
+		changed = true
+	}
+	return idx, changed
+}
+
+func referencedCollections(head sessionLibrary) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range head.Threads {
+		for _, p := range t.Pieces {
+			if p.Collection != "" {
+				out[p.Collection] = true
+			}
+		}
+	}
+	return out
 }
 
 type sessionLibrary struct {
@@ -175,6 +408,7 @@ func (s batchStore) readLegacyLibrary(ctx context.Context, remote bool) (session
 		}
 	}
 	slices.Sort(keys)
+	idx := newThreadIndex(0)
 	var mu sync.Mutex
 	var failures []error
 	workers := make(chan struct{}, 3)
@@ -205,14 +439,12 @@ func (s batchStore) readLegacyLibrary(ctx context.Context, remote bool) (session
 				return
 			}
 			for _, t := range h.Threads {
-				identity := t.identity()
-				if old := library.Threads[identity]; preferCurrentThread(t, old) {
-					library.Threads[identity] = t
-				}
+				idx.merge(t)
 			}
 		})
 	}
 	wg.Wait()
+	library.Threads = idx.threads
 	return library, errors.Join(append(failures, ctx.Err())...)
 }
 func strongSessionTag(tag string) bool {

@@ -10,6 +10,7 @@ import (
 	pathpkg "path"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // remoteSize probes the remote file's byte length without downloading its body.
@@ -73,14 +74,23 @@ func (d *dav) propfindSize(ctx context.Context, u string) (size int64, exists bo
 }
 
 type remoteSessionFile struct {
-	size int64
-	etag string
+	size     int64
+	etag     string
+	modified time.Time
 }
 
 // listRemoteSizes lists direct child files in a WebDAV collection and returns
 // their getcontentlength (-1 when omitted). It returns nil, nil when the server
 // does not support PROPFIND so callers can fall back to per-file probes.
 func (d *dav) listRemoteSizes(ctx context.Context, dirs ...string) (map[string]remoteSessionFile, error) {
+	return d.listRemoteEntries(ctx, false, dirs...)
+}
+
+func (d *dav) listRemoteDirs(ctx context.Context, dirs ...string) (map[string]remoteSessionFile, error) {
+	return d.listRemoteEntries(ctx, true, dirs...)
+}
+
+func (d *dav) listRemoteEntries(ctx context.Context, dirsOnly bool, dirs ...string) (map[string]remoteSessionFile, error) {
 	address := d.url(dirs...) + "/"
 	res, err := d.send(ctx, "PROPFIND", address, nil, map[string]string{"Depth": "1"})
 	if err != nil {
@@ -101,6 +111,7 @@ func (d *dav) listRemoteSizes(ctx context.Context, dirs ...string) (map[string]r
 			Href       string    `xml:"href"`
 			Length     string    `xml:"propstat>prop>getcontentlength"`
 			Tag        string    `xml:"propstat>prop>getetag"`
+			Modified   string    `xml:"propstat>prop>getlastmodified"`
 			Collection *struct{} `xml:"propstat>prop>resourcetype>collection"`
 		} `xml:"response"`
 	}
@@ -111,7 +122,7 @@ func (d *dav) listRemoteSizes(ctx context.Context, dirs ...string) (map[string]r
 	basePath := pathpkg.Clean(base.Path)
 	out := map[string]remoteSessionFile{}
 	for _, e := range ms.Entries {
-		if e.Collection != nil {
+		if (e.Collection != nil) != dirsOnly {
 			continue
 		}
 		u, err := base.Parse(e.Href)
@@ -123,10 +134,13 @@ func (d *dav) listRemoteSizes(ctx context.Context, dirs ...string) (map[string]r
 			continue
 		}
 		size := int64(-1)
-		if n, err := strconv.ParseInt(strings.TrimSpace(e.Length), 10, 64); err == nil && n >= 0 {
-			size = n
+		if !dirsOnly {
+			if n, err := strconv.ParseInt(strings.TrimSpace(e.Length), 10, 64); err == nil && n >= 0 {
+				size = n
+			}
 		}
-		out[pathpkg.Base(p)] = remoteSessionFile{size, strings.TrimSpace(e.Tag)}
+		modified, _ := http.ParseTime(strings.TrimSpace(e.Modified))
+		out[pathpkg.Base(p)] = remoteSessionFile{size, strings.TrimSpace(e.Tag), modified}
 	}
 	return out, nil
 }

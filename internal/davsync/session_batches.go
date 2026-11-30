@@ -605,13 +605,22 @@ func resumeSessionBatch(ctx context.Context, c Config, id, remoteDir string) (Se
 				return result, err
 			}
 			changes := map[string]currentChange{}
-			for _, ch := range plan.Changes {
+			idx := newThreadIndex(len(plan.Changes))
+			var buf [4]string
+			for _, planKey := range slices.Sorted(maps.Keys(plan.Changes)) {
+				ch := plan.Changes[planKey]
 				key := ch.Thread.identity()
-				if previous := changes[key].Thread; preferCurrentThread(ch.Thread, previous) {
+				matched := idx.matchKeys(buf[:0], key, ch.Thread)
+				_, previous := idx.best(matched)
+				if preferCurrentThread(ch.Thread, previous) {
+					for _, mk := range matched {
+						delete(changes, mk)
+					}
+					idx.replace(matched, key, ch.Thread)
 					changes[key] = ch
 				}
 			}
-			plan.Changes, plan.Checks, plan.Unified = changes, nil, true
+			plan.Changes, plan.Checks, plan.Unified, plan.Compact = changes, nil, true, true
 			if err := cur.moveLegacyPieces(ctx, &plan, legacy); err != nil {
 				return result, err
 			}
