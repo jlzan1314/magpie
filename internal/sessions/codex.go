@@ -37,6 +37,7 @@ type cxLine struct {
 		Usage          *cxUsage        `json:"usage"`
 		ThreadUsage    *cxUsage        `json:"thread_token_usage"`
 		ID             string          `json:"id"`
+		Timestamp      string          `json:"timestamp"`
 		Cwd            string          `json:"cwd"`
 		Model          string          `json:"model"`
 		// session_meta's
@@ -716,6 +717,11 @@ func codexBody(s *state, b []byte, main bool) {
 			codexApply(s, codexState(s).record(codexContribution{ResponseID: p.ResponseID, Session: p.SessionID, ThreadID: p.ThreadID, Turn: p.TurnID, Model: s.Model, At: at, Usage: *p.Usage, Total: p.ThreadUsage}))
 		}
 	case l.Type == "session_meta":
+		if p.Timestamp != "" {
+			if created, err := time.Parse(time.RFC3339Nano, p.Timestamp); err == nil && !created.IsZero() && (s.Start.IsZero() || created.Before(s.Start)) {
+				s.Start = created
+			}
+		}
 		identity, conflict := codexIdentityFromMeta(p.ID, p.Source, p.ParentThreadID)
 		if identity.ID != "" {
 			noteCodexIdentity(s, identity, conflict)

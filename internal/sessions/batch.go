@@ -405,6 +405,11 @@ func knownBatchTargets(ctx context.Context, entries []BatchConversation, targets
 		if unified {
 			wanted[c.syncContentKey()] = true
 			wanted["session:"+c.SyncIdentity()] = true
+			for _, src := range c.Sources {
+				if src.Agent != "" && src.ID != "" {
+					wanted[batchSourceKey(src.Agent, src.ID)] = true
+				}
+			}
 		}
 	}
 	return indexBatchTargets(ctx, targets, map[string]map[string]bool{project: wanted}, global)
@@ -412,6 +417,10 @@ func knownBatchTargets(ctx context.Context, entries []BatchConversation, targets
 
 func (c BatchConversation) syncContentKey() string {
 	return "content:" + c.SyncIdentity() + "\x00" + c.Fingerprint()
+}
+
+func batchSourceKey(agent, id string) string {
+	return "source:" + agent + "\x00" + id
 }
 
 // BatchReceiver indexes local transcripts once, then imports a remote snapshot
@@ -493,6 +502,15 @@ func indexBatchTargets(ctx context.Context, targets []string, wanted map[string]
 				known[key] = match
 			}
 		}
+		if s.ID != "" {
+			sourceKey := batchSourceKey(s.Agent, s.ID)
+			if wanted == nil || wanted[project][sourceKey] {
+				key.fingerprint = sourceKey
+				if old, found := known[key]; !found || s.Last.After(old.Last) || s.Last.Equal(old.Last) && s.ID < old.ID {
+					known[key] = match
+				}
+			}
+		}
 	}
 	return known
 }
@@ -511,8 +529,12 @@ func importBatchItem(ctx context.Context, c BatchConversation, target, cwd strin
 	if unified {
 		key = c.syncContentKey()
 	}
-	if old, ok := existing[batchDestination{target, project, key}]; ok {
-		r.Session, r.Command, r.Existing = old.ID, resumeCommand("", target, old.ID, old.Cwd, old.Path), true
+	oldMatch, ok := existing[batchDestination{target, project, key}]
+	if !ok && unified {
+		oldMatch, ok = existing[batchDestination{target, project, c.Fingerprint()}]
+	}
+	if ok {
+		r.Session, r.Command, r.Existing = oldMatch.ID, resumeCommand("", target, oldMatch.ID, oldMatch.Cwd, oldMatch.Path), true
 		return r
 	}
 	var s CarryResult
@@ -520,6 +542,16 @@ func importBatchItem(ctx context.Context, c BatchConversation, target, cwd strin
 	var err error
 	if unified {
 		old := existing[batchDestination{target, project, "session:" + c.SyncIdentity()}]
+		if old.ID == "" {
+			for _, src := range c.Sources {
+				if src.Agent == target && src.ID != "" {
+					if match, ok := existing[batchDestination{target, project, batchSourceKey(src.Agent, src.ID)}]; ok {
+						old = match
+						break
+					}
+				}
+			}
+		}
 		if batchDirectory(old.Cwd) {
 			cwd = old.Cwd
 		}

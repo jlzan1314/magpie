@@ -119,8 +119,12 @@ func TestCurrentBackupConcurrentWriters(t *testing.T) {
 		store.localRoot = t.TempDir()
 		plan := currentPlan{Unified: true, Changes: map[string]currentChange{}}
 		for _, title := range []string{id, "shared conversation"} {
+			sourceID := id
+			if title == "shared conversation" {
+				sourceID = id + "-shared"
+			}
 			c := sessions.BatchConversation{
-				Sources: []sessions.BatchSource{{Agent: "codex", ID: id}}, Title: title,
+				Sources: []sessions.BatchSource{{Agent: "codex", ID: sourceID}}, Title: title,
 				Start: creation, Last: creation.Add(time.Duration(i) * time.Minute),
 				Parts: []sessions.Part{{Role: "user", Kind: "text", Text: title + " " + id}},
 			}
@@ -261,5 +265,165 @@ func TestCatalogRemoteDirectoriesOverlap(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCurrentBackupDeduplicatesBySizeAndTimeAndPrunesStorage(t *testing.T) {
+	fake := newSizeAwareDAV()
+	var propfinds, deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PROPFIND" {
+			propfinds.Add(1)
+		}
+		if r.Method == http.MethodDelete {
+			deletes.Add(1)
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	prevGrace := sessionGCGrace
+	sessionGCGrace = 0
+	t.Cleanup(func() { sessionGCGrace = prevGrace })
+
+	ctx := context.Background()
+	cfg := Config{URL: srv.URL + "/dav", User: "me", Password: "pw", Passphrase: "dedup prune test"}
+	backupTestHome(t, t.TempDir(), cfg)
+	dav, err := newDAV(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := currentStore(cfg, dav)
+	for _, dirs := range [][]string{
+		{folder},
+		{folder, sessionDAVDir},
+		{folder, sessionDAVDir, currentSessionDir},
+		{folder, sessionDAVDir, currentSessionDir, "heads"},
+		{folder, sessionDAVDir, currentSessionDir, "threads"},
+	} {
+		if err := dav.ensureSessionCollection(ctx, dirs); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stage := func(origin, sourceID, title string, start, last time.Time, parts []sessions.Part, withSize bool) (string, currentThread) {
+		c := sessions.BatchConversation{
+			Sources: []sessions.BatchSource{{Agent: "codex", ID: sourceID}},
+			Title:   title,
+			Start:   start,
+			Last:    last,
+			Parts:   parts,
+		}
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		th := currentThread{
+			Meta:        c,
+			Origin:      origin,
+			Count:       len(c.Parts),
+			Fingerprint: c.Fingerprint(),
+			Revision:    batchDigest(raw),
+		}
+		if withSize {
+			th.Size = partsSize(c.Parts)
+		}
+		key := th.identity()
+		piece, err := store.stagePiece(ctx, sessions.BatchConversation{Parts: c.Parts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		piece.Collection = key
+		th.Meta.Parts, th.Pieces = nil, []currentPiece{piece}
+		ps := store.inThread(key)
+		for _, o := range piece.objects() {
+			data, err := readBatchFile(store.filename(o.kind, o.id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ready bool
+			if _, err := ps.publishObject(ctx, o, int64(len(data)), nil, batchStore{}, nil, &ready); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return key, th
+	}
+
+	t0 := time.Date(2026, time.November, 20, 10, 0, 0, 0, time.UTC)
+	// 1. Same native source ID, different Start: larger copy must win even if its Last is earlier.
+	kSmall, thSmall := stage("dev-a", testThreadA, "same codex thread", t0, t0.Add(2*time.Hour), []sessions.Part{
+		{Role: "user", Kind: "text", Text: "short trimmed copy"},
+	}, true)
+	kLarge, thLarge := stage("dev-b", testThreadA, "same codex thread", t0.Add(time.Minute), t0.Add(time.Hour), []sessions.Part{
+		{Role: "user", Kind: "text", Text: "full native copy " + strings.Repeat("detail ", 30)},
+		{Role: "assistant", Kind: "text", Text: "full answer"},
+	}, true)
+
+	// 2. Identical content Fingerprint across different native IDs: latest Last must win.
+	sharedParts := []sessions.Part{{Role: "user", Kind: "text", Text: "identical transcript body"}}
+	kFPOld, thFPOld := stage("dev-a", testThreadB, "fp dup", t0, t0.Add(10*time.Minute), sharedParts, false)
+	kFPNew, thFPNew := stage("dev-b", testThreadC, "fp dup", t0.Add(2*time.Minute), t0.Add(20*time.Minute), sharedParts, false)
+
+	head := newSessionLibrary()
+	head.Threads[kSmall] = thSmall
+	head.Threads[kLarge] = thLarge
+	head.Threads[kFPOld] = thFPOld
+	head.Threads[kFPNew] = thFPNew
+	if err := store.writeHead(ctx, head, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a legacy device head and an unreferenced legacy flat file.
+	legacyHeadKey := batchDigest([]byte("stale-legacy-device"))
+	legacyHeadPath := "/dav/" + folder + "/" + sessionDAVDir + "/" + currentSessionDir + "/heads/session_" + legacyHeadKey + "_session_manifest.sealed"
+	legacyFlatPath := "/dav/" + folder + "/" + sessionDAVDir + "/" + currentSessionDir + "/session_" + batchDigest([]byte("flat")) + "_conversations.sealed"
+	fake.mu.Lock()
+	fake.files[legacyHeadPath] = []byte("stale-head")
+	fake.files[legacyFlatPath] = []byte("stale-flat")
+	fake.mu.Unlock()
+
+	// Trigger compaction + cleanup via SyncLocalSessions (no local sessions needed).
+	res, err := SyncLocalSessions(ctx)
+	if err != nil {
+		t.Fatalf("SyncLocalSessions: %v", err)
+	}
+	if res.Conversations != 2 {
+		t.Fatalf("expected 2 deduplicated conversations, got %d", res.Conversations)
+	}
+	after, err := store.readLibrary(ctx, true)
+	if err != nil || len(after.Threads) != 2 {
+		t.Fatalf("deduplicated library: len=%d err=%v", len(after.Threads), err)
+	}
+	if _, ok := after.Threads[kLarge]; !ok {
+		t.Fatalf("expected larger thread %s to win over %s", kLarge, kSmall)
+	}
+	if _, ok := after.Threads[kFPNew]; !ok {
+		t.Fatalf("expected newer fingerprint thread %s to win over %s", kFPNew, kFPOld)
+	}
+
+	// Superseded thread directories, stale legacy head, and stale flat file must all be deleted.
+	fake.mu.Lock()
+	_, hasLegacyHead := fake.files[legacyHeadPath]
+	_, hasLegacyFlat := fake.files[legacyFlatPath]
+	hasSmallDir := fake.dirs["/dav/"+folder+"/"+sessionDAVDir+"/"+currentSessionDir+"/threads/"+kSmall]
+	hasFPOldDir := fake.dirs["/dav/"+folder+"/"+sessionDAVDir+"/"+currentSessionDir+"/threads/"+kFPOld]
+	hasLargeDir := fake.dirs["/dav/"+folder+"/"+sessionDAVDir+"/"+currentSessionDir+"/threads/"+kLarge]
+	hasFPNewDir := fake.dirs["/dav/"+folder+"/"+sessionDAVDir+"/"+currentSessionDir+"/threads/"+kFPNew]
+	fake.mu.Unlock()
+	if hasLegacyHead || hasLegacyFlat || hasSmallDir || hasFPOldDir {
+		t.Fatalf("unreferenced remote storage remained: legacyHead=%v legacyFlat=%v smallDir=%v fpOldDir=%v",
+			hasLegacyHead, hasLegacyFlat, hasSmallDir, hasFPOldDir)
+	}
+	if !hasLargeDir || !hasFPNewDir {
+		t.Fatalf("winning thread directories were deleted: large=%v fpNew=%v", hasLargeDir, hasFPNewDir)
+	}
+
+	// Steady-state sync immediately after sweep must perform zero GC PROPFIND/DELETE calls.
+	propfinds.Store(0)
+	deletes.Store(0)
+	if _, err := SyncLocalSessions(ctx); err != nil {
+		t.Fatalf("steady-state sync: %v", err)
+	}
+	if propfinds.Load() != 0 || deletes.Load() != 0 {
+		t.Fatalf("steady-state sync ran unnecessary GC: propfinds=%d deletes=%d", propfinds.Load(), deletes.Load())
 	}
 }

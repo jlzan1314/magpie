@@ -10,10 +10,18 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/yetone/magpie/internal/backup"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/sessions"
+)
+
+var (
+	sessionGCGrace         = 15 * time.Minute
+	sessionGCSweepInterval = 24 * time.Hour
 )
 
 func (s batchStore) stagePiece(ctx context.Context, c sessions.BatchConversation) (currentPiece, error) {
@@ -58,6 +66,7 @@ type currentPlan struct {
 	Failed     []sessions.BatchFailure
 	Duplicates int  `json:",omitempty"`
 	Unified    bool `json:",omitempty"`
+	Compact    bool `json:",omitempty"`
 }
 
 func (s batchStore) checkpoint() string { return filepath.Join(s.localRoot, "marks.json") }
@@ -105,7 +114,7 @@ func (s batchStore) prepareLocalArchive(ctx context.Context, head sessionLibrary
 			plan.Checks[key] = revision
 			return nil
 		}
-		t := currentThread{Meta: c, Origin: origin, Device: host, Revision: revision, Fingerprint: c.Fingerprint(), Count: len(c.Parts)}
+		t := currentThread{Meta: c, Origin: origin, Device: host, Revision: revision, Fingerprint: c.Fingerprint(), Count: len(c.Parts), Size: partsSize(c.Parts)}
 		t.Meta.Parts = nil
 		start := 0
 		if old.Count > 0 && old.Count <= len(c.Parts) && fingerprintPrefix(c, old.Count) == old.Fingerprint {
@@ -137,76 +146,82 @@ func fingerprintPrefix(c sessions.BatchConversation, n int) string {
 	return c.Fingerprint()
 }
 
-func preferCurrentThread(candidate, old currentThread) bool {
-	if old.Revision == "" {
-		return true
-	}
-	if order := candidate.Meta.Last.Compare(old.Meta.Last); order != 0 {
-		return order > 0
-	}
-	if candidate.Count != old.Count {
-		return candidate.Count > old.Count
-	}
-	return strings.Compare(candidate.Fingerprint, old.Fingerprint) > 0
-}
-
 func rewritesOwnSession(candidate, old currentThread) bool {
-	return old.Revision != "" && candidate.Origin == old.Origin && candidate.Meta.Sources[0] == old.Meta.Sources[0] &&
-		candidate.Fingerprint != old.Fingerprint && !candidate.Meta.Last.Before(old.Meta.Last)
+	if old.Revision == "" || candidate.Origin != old.Origin || candidate.Meta.Last.Before(old.Meta.Last) {
+		return false
+	}
+	if !threadsShareNativeSource(candidate, old) {
+		return false
+	}
+	return candidate.Revision != old.Revision
 }
 
 func (s batchStore) prepareUnified(ctx context.Context, head sessionLibrary, req SessionBatchRequest, extra []sessions.BatchConversation) (currentPlan, error) {
-	plan := currentPlan{Changes: map[string]currentChange{}, Checks: map[string]string{}, Unified: true}
+	headIdx, compacted := indexLibrary(head)
+	plan := currentPlan{Changes: map[string]currentChange{}, Checks: map[string]string{}, Unified: true, Compact: compacted}
 	origin, err := sessionDeviceID()
 	if err != nil {
 		return plan, err
 	}
 	host, _ := os.Hostname()
 	marks := s.marks()
+	planIdx := newThreadIndex(0)
+	seen := newThreadIndex(0)
 	local := map[sessions.BatchSource]string{}
-	for key, t := range head.Threads {
+	for key, t := range headIdx.threads {
 		if t.Origin == origin {
-			local[t.Meta.Sources[0]] = key
+			for _, ref := range t.Meta.Sources {
+				if ref.Agent != "" && ref.ID != "" {
+					local[nativeSourceKey(ref)] = key
+				}
+			}
 		}
 	}
 	skip := func(ref sessions.BatchSource, stamp string) bool {
-		key, ok := local[ref]
-		t := head.Threads[key]
+		key, ok := local[nativeSourceKey(ref)]
+		t := headIdx.threads[key]
 		if !ok || stamp == "" || marks[key] != (currentMark{stamp, t.Revision}) {
 			return false
 		}
 		plan.Checks[key] = t.Revision
 		return true
 	}
-	visited := map[string]bool{}
 	localCapture := true
 	visit := func(c sessions.BatchConversation, mark string) error {
 		raw, err := json.Marshal(c)
 		if err != nil {
 			return err
 		}
-		candidate := currentThread{Meta: c, Origin: origin, Device: host, Count: len(c.Parts), Revision: batchDigest(raw), Fingerprint: c.Fingerprint()}
+		candidate := currentThread{Meta: c, Origin: origin, Device: host, Count: len(c.Parts), Size: partsSize(c.Parts), Revision: batchDigest(raw), Fingerprint: c.Fingerprint()}
 		key := candidate.identity()
-		if visited[key] {
+		var seenBuf [4]string
+		if len(seen.matchKeys(seenBuf[:0], key, candidate)) > 0 {
 			plan.Duplicates++
 		}
-		visited[key] = true
-		base := head.Threads[key]
-		old := base
-		pending, changed := plan.Changes[key]
-		if changed {
-			old = pending.Thread
+		seen.merge(candidate)
+		var baseBuf [4]string
+		baseKeys := headIdx.matchKeys(baseBuf[:0], key, candidate)
+		baseKey, base := headIdx.best(baseKeys)
+		var planBuf [4]string
+		pendingKeys := planIdx.matchKeys(planBuf[:0], key, candidate)
+		_, pending := planIdx.best(pendingKeys)
+		old, fromPlan := base, false
+		if pending.Revision != "" && (old.Revision == "" || preferCurrentThread(pending, old)) {
+			old, fromPlan = pending, true
 		}
 		if !preferCurrentThread(candidate, old) && !(localCapture && rewritesOwnSession(candidate, old)) {
-			if !changed {
-				plan.Checks[key] = old.Revision
+			if !fromPlan && baseKey != "" {
+				plan.Checks[baseKey] = base.Revision
 			}
 			return nil
 		}
 		start := 0
-		if base.Count > 0 && base.Count <= candidate.Count && fingerprintPrefix(c, base.Count) == base.Fingerprint {
-			start = base.Count
-			candidate.Pieces = slices.Clone(base.Pieces)
+		for _, bk := range baseKeys {
+			bt := headIdx.threads[bk]
+			if bt.Count > start && bt.Count <= candidate.Count && fingerprintPrefix(c, bt.Count) == bt.Fingerprint {
+				start = bt.Count
+				candidate.Pieces = slices.Clone(bt.Pieces)
+			}
 		}
 		if start < candidate.Count {
 			p, err := s.stagePiece(ctx, sessions.BatchConversation{Parts: c.Parts[start:]})
@@ -217,11 +232,18 @@ func (s batchStore) prepareUnified(ctx context.Context, head sessionLibrary, req
 			candidate.Pieces = append(candidate.Pieces, p)
 		}
 		candidate.Meta.Parts = nil
+		for _, pk := range pendingKeys {
+			delete(plan.Changes, pk)
+		}
+		planIdx.replace(pendingKeys, key, candidate)
 		plan.Changes[key] = currentChange{base.Revision, candidate, mark}
 		delete(plan.Checks, key)
+		for _, bk := range baseKeys {
+			delete(plan.Checks, bk)
+		}
 		return nil
 	}
-	plan.Failed, err = sessions.VisitBatch(ctx, req.Sources, req.All, true, len(head.Threads) != 0, skip, visit)
+	plan.Failed, err = sessions.VisitBatch(ctx, req.Sources, req.All, true, len(headIdx.threads) != 0, skip, visit)
 	if err != nil {
 		return plan, err
 	}
@@ -424,20 +446,26 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 		if err != nil {
 			return r, err
 		}
-		dirty := false
+		beforeCollections := referencedCollections(head)
+		idx, compacted := indexLibrary(head)
+		dirty := compacted
 		written := map[string]string{}
-		for key, ch := range changes {
-			old := head.Threads[key]
-			if old.Revision == ch.Thread.Revision {
+		var buf [4]string
+		for _, key := range slices.Sorted(maps.Keys(changes)) {
+			ch := changes[key]
+			matched := idx.matchKeys(buf[:0], key, ch.Thread)
+			oldKey, old := idx.best(matched)
+			if old.Revision == ch.Thread.Revision && len(matched) == 1 && oldKey == key {
 				continue
 			}
 			if !preferCurrentThread(ch.Thread, old) && !(old.Revision == ch.Base && rewritesOwnSession(ch.Thread, old)) {
 				continue
 			}
-			head.Threads[key] = ch.Thread
+			idx.replace(matched, key, ch.Thread)
 			written[key] = ch.Thread.Revision
 			dirty = true
 		}
+		head.Threads = idx.threads
 		if len(head.Threads) == 0 {
 			return r, errEmptySessionBatch
 		}
@@ -463,8 +491,18 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 			if err != nil {
 				return r, err
 			}
+			var obsIdx *threadIndex
 			for key, revision := range written {
-				if t := observed.Threads[key]; t.Revision != revision && !preferCurrentThread(t, head.Threads[key]) {
+				expected := head.Threads[key]
+				if t, ok := observed.Threads[key]; ok && (t.Revision == revision || preferCurrentThread(t, expected)) {
+					continue
+				}
+				if obsIdx == nil {
+					obsIdx, _ = indexLibrary(observed)
+				}
+				obsMatched := obsIdx.matchKeys(buf[:0], key, expected)
+				_, bestObs := obsIdx.best(obsMatched)
+				if bestObs.Revision != revision && !preferCurrentThread(bestObs, expected) {
 					return r, errChanged
 				}
 			}
@@ -474,6 +512,11 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 			r.Skipped++
 		}
 		marks := s.marks()
+		for key := range marks {
+			if _, exists := head.Threads[key]; !exists {
+				delete(marks, key)
+			}
+		}
 		for key, ch := range changes {
 			if head.Threads[key].Revision == ch.Thread.Revision {
 				marks[key] = currentMark{ch.Mark, ch.Thread.Revision}
@@ -485,18 +528,163 @@ func (s batchStore) commitPlan(ctx context.Context, plan currentPlan) (SessionBa
 		}
 		r.Backup, r.Remote, r.Conversations = currentSessionID, true, len(head.visible())
 		r.selected = map[string]currentThread{}
-		for key := range changes {
-			r.selected[key] = head.Threads[key]
+		var finalIdx *threadIndex
+		for key, ch := range changes {
+			if t, ok := head.Threads[key]; ok {
+				r.selected[key] = t
+			} else {
+				if finalIdx == nil {
+					finalIdx, _ = indexLibrary(head)
+				}
+				if bestKey, t := finalIdx.best(finalIdx.matchKeys(buf[:0], key, ch.Thread)); bestKey != "" {
+					r.selected[bestKey] = t
+				}
+			}
 		}
 		for key := range plan.Checks {
 			if t, ok := head.Threads[key]; ok {
 				r.selected[key] = t
 			}
 		}
+		live := referencedCollections(head)
+		superseded := diffCollections(beforeCollections, live)
+		fullSweep := compacted || plan.Compact || s.sweepDue()
+		if len(superseded) > 0 || fullSweep {
+			s.pruneUnreferencedStorage(ctx, superseded, live, head, fullSweep)
+		}
 		updateSessionActivity(ctx, func(a *SessionActivity) { a.Objects = a.Count; a.Bytes = a.Total; a.Sending = 0 })
 		return r, nil
 	}
 	return r, errChanged
+}
+
+func diffCollections(before, live map[string]bool) []string {
+	var removed []string
+	for dir := range before {
+		if !live[dir] {
+			removed = append(removed, dir)
+		}
+	}
+	return removed
+}
+
+func (s batchStore) sweepMarker() string {
+	return filepath.Join(s.localRoot, "gc-last")
+}
+
+func (s batchStore) sweepDue() bool {
+	if s.localRoot == "" {
+		return true
+	}
+	fi, err := os.Stat(s.sweepMarker())
+	if err != nil {
+		return true
+	}
+	return sessionGCSweepInterval <= 0 || time.Since(fi.ModTime()) >= sessionGCSweepInterval
+}
+
+func remoteEntryStale(modified time.Time) bool {
+	if sessionGCGrace <= 0 {
+		return true
+	}
+	return !modified.IsZero() && time.Since(modified) >= sessionGCGrace
+}
+
+func (s batchStore) pruneUnreferencedStorage(ctx context.Context, superseded []string, live map[string]bool, observed sessionLibrary, fullSweep bool) {
+	if s.dav == nil || ctx.Err() != nil {
+		return
+	}
+	targets := map[string]struct{}{}
+	for _, dir := range superseded {
+		if validBatchID(dir) && !live[dir] {
+			targets[s.dav.url(folder, sessionDAVDir, currentSessionDir, "threads", dir)+"/"] = struct{}{}
+		}
+	}
+	legacyActive := false
+	listFailed := false
+	hasFlatPieces := false
+	if fullSweep {
+		dirs, err := s.dav.listRemoteDirs(ctx, folder, sessionDAVDir, currentSessionDir, "threads")
+		if err != nil || dirs == nil {
+			listFailed = true
+		} else {
+			for dir, info := range dirs {
+				if validBatchID(dir) && !live[dir] && remoteEntryStale(info.modified) {
+					targets[s.dav.url(folder, sessionDAVDir, currentSessionDir, "threads", dir)+"/"] = struct{}{}
+				}
+			}
+		}
+		for _, t := range observed.Threads {
+			for _, p := range t.Pieces {
+				if p.Collection == "" {
+					hasFlatPieces = true
+					break
+				}
+			}
+			if hasFlatPieces {
+				break
+			}
+		}
+		if !hasFlatPieces {
+			heads, err := s.dav.listRemoteSizes(ctx, folder, sessionDAVDir, currentSessionDir, "heads")
+			if err != nil || heads == nil {
+				listFailed = true
+			} else {
+				var staleHeads []string
+				for name, info := range heads {
+					k := strings.TrimSuffix(strings.TrimPrefix(name, "session_"), "_session_manifest.sealed")
+					if !validBatchID(k) || name != "session_"+k+"_session_manifest.sealed" || k == sharedSessionHead {
+						continue
+					}
+					if !remoteEntryStale(info.modified) {
+						legacyActive = true
+						break
+					}
+					staleHeads = append(staleHeads, name)
+				}
+				if !legacyActive {
+					for _, name := range staleHeads {
+						targets[s.dav.url(folder, sessionDAVDir, currentSessionDir, "heads", name)] = struct{}{}
+					}
+					flat, err := s.dav.listRemoteSizes(ctx, folder, sessionDAVDir, currentSessionDir)
+					if err != nil || flat == nil {
+						listFailed = true
+					} else {
+						for name, info := range flat {
+							if strings.HasPrefix(name, "session_") && strings.HasSuffix(name, ".sealed") && remoteEntryStale(info.modified) {
+								targets[s.dav.url(folder, sessionDAVDir, currentSessionDir, name)] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	urls := slices.Sorted(maps.Keys(targets))
+	var deleteFailed atomic.Bool
+	if len(urls) > 0 {
+		workers := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, address := range urls {
+			if ctx.Err() != nil {
+				break
+			}
+			workers <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-workers }()
+				if ctx.Err() != nil {
+					return
+				}
+				if _, err := deleteDAVBackup(ctx, s.dav, address); err != nil {
+					deleteFailed.Store(true)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	if fullSweep && !legacyActive && !hasFlatPieces && !listFailed && !deleteFailed.Load() && ctx.Err() == nil && s.localRoot != "" {
+		_ = writeBatchFile(s.sweepMarker(), []byte(time.Now().UTC().Format(time.RFC3339)))
+	}
 }
 
 func (s batchStore) updateCurrent(ctx context.Context, req SessionBatchRequest, extra []sessions.BatchConversation, onPrepared func(string, []sessions.BatchFailure) error) (SessionBatchResult, error) {
@@ -519,7 +707,7 @@ func (s batchStore) updateCurrent(ctx context.Context, req SessionBatchRequest, 
 			return SessionBatchResult{}, err
 		}
 	}
-	if len(plan.Changes) == 0 && len(plan.Checks) > 0 {
+	if len(plan.Changes) == 0 && (len(plan.Checks) > 0 || plan.Compact || (len(head.Threads) > 0 && s.sweepDue())) {
 		return s.commitPlan(ctx, plan)
 	}
 	if len(plan.Changes) == 0 {

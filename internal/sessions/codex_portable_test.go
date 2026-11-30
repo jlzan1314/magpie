@@ -696,3 +696,22 @@ func TestPortCodexRolloutsLeftKeepsItsOwnState(t *testing.T) {
 		t.Fatalf("not written: %s", got[0])
 	}
 }
+
+func TestCodexSessionMetaPayloadTimestampSetsStart(t *testing.T) {
+	created := time.Date(2026, time.November, 17, 8, 51, 11, 173000000, time.UTC)
+	flushed := time.Date(2026, time.November, 17, 8, 51, 51, 44000000, time.UTC)
+	lines := []string{
+		`{"timestamp":"` + flushed.Format(time.RFC3339Nano) + `","type":"session_meta","payload":{"id":"` + portThread + `","timestamp":"` + created.Format(time.RFC3339Nano) + `","cwd":"/tmp/work"}}`,
+		`{"timestamp":"` + flushed.Format(time.RFC3339Nano) + `","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`,
+	}
+	home, _ := portHome(t, lines, false)
+	t.Setenv("CODEX_HOME", home)
+	Reset()
+	s, ok := Find("codex", portThread)
+	if !ok {
+		t.Fatalf("codex session %s not found", portThread)
+	}
+	if !s.Start.Equal(created) {
+		t.Fatalf("Start = %s, want payload timestamp %s", s.Start, created)
+	}
+}
