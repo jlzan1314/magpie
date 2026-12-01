@@ -757,11 +757,11 @@ window.sessionBatchForm = function (followsServer, tracker, sync) {
   const clear = el("button", "text", t("Clear"));
   clear.type = "button";
   const selectedBackup = el("div", "bar", selection, clear);
-  const chosenTargets = () => targets.filter(c => c.input.checked).map(c => c.agent);
+  const chosenTargets = () => targets.filter(c => !c.input.disabled && c.input.checked).map(c => c.agent);
   const chooseBackup = (id, choice) => {
     restore = { id, entry: choice?.id, title: choice?.title };
     update();
-    destinations.querySelector("input")?.focus(NO_SCROLL);
+    destinations.querySelector("input:not(:disabled)")?.focus(NO_SCROLL);
   };
   clear.onclick = () => { restore = undefined; update(); };
   form.useSessionBackup = chooseBackup;
@@ -792,10 +792,20 @@ window.sessionBatchForm = function (followsServer, tracker, sync) {
     const prefs = (sessionPrefsDraft !== sessionPrefsSaved || draftAtOpen !== sessionPrefsDraft
       ? sessionPrefsDraft : r.preferences) || {};
     autoImport.input.checked = !!prefs.autoImport;
+    const targetLabel = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", orca: "Orca" };
+    const installed = r.installed && typeof r.installed === "object" ? r.installed : null;
     targets = r.targets.map(agent => {
-      const tick = batchTick(agent === "codex" ? "Codex" : "Claude Code");
+      const isInstalled = installed ? !!installed[agent] : true;
+      const tick = batchTick(targetLabel[agent] || agent);
       tick.agent = agent;
-      tick.input.checked = (prefs.targets || []).includes(agent);
+      tick.installed = isInstalled;
+      tick.input.disabled = !isInstalled;
+      tick.input.checked = isInstalled && (prefs.targets || []).includes(agent);
+      if (!isInstalled) {
+        tick.label.classList.add("disabled");
+        tick.label.title = t("Not installed");
+        tick.label.append(el("span", "sub session-batch-uninstalled", `(${t("Not installed")})`));
+      }
       return tick;
     });
     destinations.append(...targets.map(c => c.label));
@@ -872,11 +882,13 @@ function showBatchResult(out, r, request) {
     }
     const line = el("div", "session-batch-result");
     const code = el("code", "", item.agent + " · " + item.session);
-    const resume = el("button", "text", t("Copy resume command"));
-    resume.onclick = () => copy(item.command, resume);
     line.append(code);
     if (item.existing) line.append(el("span", "", t("Reused existing session")));
-    line.append(resume);
+    if (item.command) {
+      const resume = el("button", "text", t("Copy resume command"));
+      resume.onclick = () => copy(item.command, resume);
+      line.append(resume);
+    }
     out.append(line);
   }
   for (const f of r.failed || []) {

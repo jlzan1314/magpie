@@ -49,6 +49,9 @@ func SaveSessionPreferences(prefs SessionPreferences) error {
 		if err := sessions.CheckBatchTargets(prefs.Targets, ""); err != nil {
 			return err
 		}
+		if err := checkInstalledBatchTargets(prefs.Targets); err != nil {
+			return err
+		}
 		prefs.ImportScope = stateKey(c)
 	}
 	file := sessionPreferencesPath()

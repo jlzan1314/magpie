@@ -475,6 +475,11 @@ func parseAntigravity(f file) *state {
 		s.day(dateOf(c.at)).Replies++
 	}
 	agyToolUse(s, antigravityTranscript(f.path))
+	if s.Start.IsZero() {
+		if r := f.m().agy; r != nil && !r.Last.IsZero() {
+			s.saw(r.Last, false)
+		}
+	}
 	return s
 }
 
@@ -485,6 +490,7 @@ func parseAntigravity(f file) *state {
 // once. No transcript (an app before 2.30) counts none.
 func agyToolUse(s *state, path string) {
 	seen := map[int]bool{}
+	noCalls := s.Start.IsZero()
 	scanAt(path, 0, nil, func(b []byte, _, _ int64) bool {
 		var l agyLine
 		if json.Unmarshal(b, &l) != nil || l.Step == nil || seen[*l.Step] {
@@ -495,6 +501,9 @@ func agyToolUse(s *state, path string) {
 			return true
 		}
 		seen[*l.Step] = true
+		if noCalls {
+			s.saw(at, false)
+		}
 		switch {
 		case l.Source == "USER_EXPLICIT" && l.Type == "USER_INPUT":
 			for _, k := range agyAskedSkills(l.Content) {

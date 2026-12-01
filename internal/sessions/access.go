@@ -265,6 +265,7 @@ func Found() []string {
 	add("cursor", filepath.Join(CursorDir(), "chats"), filepath.Join(cursorDataDir(), "projects"), cursorEditorDB())
 	add("hermes", HermesDirs()...)
 	add("alma", almaDB())
+	add("orca", orcaDB())
 	add("openmausbot", ombDB())
 	add("liveagent", liveagentSessions())
 	add("minimax-code", minimaxSessions())

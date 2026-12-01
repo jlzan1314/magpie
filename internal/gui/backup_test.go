@@ -74,6 +74,36 @@ func TestSessionPreferencesPersistAcrossSettingsHandlers(t *testing.T) {
 	}
 }
 
+func TestSessionCandidatesReportsInstalledTargets(t *testing.T) {
+	home := sandboxHome(t)
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	codexName := "codex"
+	if runtime.GOOS == "windows" {
+		codexName = "codex.exe"
+	}
+	if err := os.WriteFile(filepath.Join(binDir, codexName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	backupRoutes(mux, folderOnly{})
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/davsync/session-candidates", strings.NewReader("{}")))
+	var reply struct {
+		Targets   []string        `json:"targets"`
+		Installed map[string]bool `json:"installed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); w.Code != 200 || err != nil {
+		t.Fatalf("session candidates: %d %s, %v", w.Code, w.Body, err)
+	}
+	if !reply.Installed["codex"] || reply.Installed["claude"] || reply.Installed["antigravity"] || reply.Installed["orca"] {
+		t.Fatalf("unexpected installed map: %+v (targets=%v)", reply.Installed, reply.Targets)
+	}
+}
+
 // folderOnly is the app's windows as far as an export needs them.
 type folderOnly struct{ Windows }
 

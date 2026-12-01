@@ -74,7 +74,8 @@ function serve(lang, posts, remoteGate) {
     if (pathname === "/api/plugins") return json({ plugins: [] });
     if (pathname === "/api/davsync") return json(new URL(request.url()).searchParams.get("view") === "session-activity" ? activity : sync);
     if (pathname === "/api/davsync/session-candidates") return json({
-      targets: ["codex", "claude"],
+      targets: ["codex", "claude", "antigravity", "orca"],
+      installed: { codex: true, claude: true, antigravity: false, orca: false },
       preferences: sessionPrefs,
     });
     if (pathname === "/api/davsync/session-preferences") {
@@ -258,7 +259,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const targets = panel.getByRole("group", { name: w("Import into agents") });
         const codex = targets.getByRole("checkbox", { name: "Codex" });
         const claude = targets.getByRole("checkbox", { name: "Claude Code" });
+        const antigravity = targets.getByRole("checkbox", { name: /Antigravity/ });
+        const orca = targets.getByRole("checkbox", { name: /Orca/ });
         await claude.waitFor();
+        assert.ok(!(await codex.isDisabled()), "installed target is selectable");
+        assert.ok(await antigravity.isDisabled(), "uninstalled target is disabled");
+        assert.ok(await orca.isDisabled(), "uninstalled target is disabled");
         const apply = panel.getByRole("button", { name: w("Merge and apply"), exact: true });
         assert.ok(await apply.isDisabled(), "an import requires at least one target");
         assert.equal(await panel.getByRole("textbox").count(), 0);

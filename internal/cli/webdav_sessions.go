@@ -152,7 +152,7 @@ func webdavAutoImport(args []string) error {
 		return err
 	}
 	if flags.NArg() != 0 || *to == "" {
-		return errors.New("use auto-import --to codex,claude, or auto-import off")
+		return errors.New("use auto-import --to codex,claude,antigravity,orca, or auto-import off")
 	}
 	targets := strings.Split(*to, ",")
 	for i := range targets {

@@ -122,6 +122,9 @@ func runSessionBatch(ctx context.Context, c Config, req SessionBatchRequest, onP
 	if err := sessions.CheckBatchTargets(req.Targets, strings.TrimSpace(req.Cwd)); err != nil {
 		return result, err
 	}
+	if err := checkInstalledBatchTargets(req.Targets); err != nil {
+		return result, err
+	}
 	if req.Entry != "" && (len(req.Backups) != 1 || req.All || len(req.Sources) > 0 || !validBatchID(req.Entry)) {
 		return result, errors.New("choose one backup to restore a single conversation")
 	}

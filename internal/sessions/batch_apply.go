@@ -32,14 +32,25 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		id = old.ID
 	}
 	var path string
-	if target == "codex" {
+	switch target {
+	case "codex":
 		path = filepath.Join(CodexDir(), "sessions", codexCarryPath(now, id))
-	} else {
+	case "claude":
 		project, err := claudeProjectName(cwd)
 		if err != nil {
 			return CarryResult{}, false, err
 		}
 		path = filepath.Join(ClaudeDir(), "projects", project, id+".jsonl")
+	case "antigravity":
+		path = antigravitySessionPath(AntigravityAppDir(), id)
+	case "orca":
+		db := orcaDB()
+		if db == "" {
+			return CarryResult{}, false, errors.New("Orca data directory is unavailable")
+		}
+		path = orcaSessionPath(db, id)
+	default:
+		return CarryResult{}, false, fmt.Errorf("native session import is unavailable for %s", target)
 	}
 	if old.Path != "" {
 		path = old.Path
@@ -61,18 +72,25 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 	items := batchCarryItems(c.Parts)
 	projected := BatchConversation{Parts: projectBatchParts(c.Parts)}
 	next := batchImportReceipt{CarryResult: result, Identity: identity, Title: c.Title, Start: c.Start, Fingerprint: projected.Fingerprint()}
-	fi, err := os.Lstat(path)
-	exists := err == nil
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return result, false, err
+	var exists bool
+	if target == "orca" {
+		exists = orcaSessionExists(path)
+	} else {
+		fi, err := os.Lstat(path)
+		exists = err == nil
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return result, false, err
+		}
+		if exists && !fi.Mode().IsRegular() {
+			return result, false, errors.New("the import path is not a regular session file")
+		}
 	}
 	var codex CodexRollout
 	var claude []byte
+	var err error
 	if exists {
-		if !fi.Mode().IsRegular() {
-			return result, false, errors.New("the import path is not a regular session file")
-		}
-		if target == "codex" {
+		switch target {
+		case "codex":
 			files, _, err := readCodexSnapshot(ctx, filepath.Join(CodexDir(), "sessions"), id)
 			if err != nil {
 				return result, false, err
@@ -81,8 +99,10 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 				return result, false, ErrCodexSyncConflict
 			}
 			codex = files[0]
-		} else if claude, err = os.ReadFile(path); err != nil {
-			return result, false, err
+		case "claude":
+			if claude, err = os.ReadFile(path); err != nil {
+				return result, false, err
+			}
 		}
 		current, err := readBatchConversation(ctx, ref, native)
 		if err != nil {
@@ -116,7 +136,8 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 			return result, false, err
 		}
 	}
-	if target == "codex" {
+	switch target {
+	case "codex":
 		if exists {
 			header, _, _ := bytes.Cut(codex.Data, []byte{'\n'})
 			lines := append([][]byte{header}, codexCarryBody(cwd, items, now)...)
@@ -125,7 +146,7 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		} else {
 			err = writeNew(path, codexCarryLines(CodexDir(), cwd, items, now, id))
 		}
-	} else {
+	case "claude":
 		lines := claudeCarryLines(cwd, items, now, id)
 		if exists {
 			current, err := os.ReadFile(path)
@@ -142,6 +163,16 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		} else {
 			err = writeNew(path, lines)
 		}
+	case "antigravity":
+		dir := filepath.Dir(filepath.Dir(path))
+		_, err = writeAntigravityCarryID(ctx, dir, cwd, c.Title, items, now, c.Last, id, true)
+	case "orca":
+		dbPath, _, ok := parseOrcaSessionPath(path)
+		orcaDir := OrcaDir()
+		if ok && dbPath != "" {
+			orcaDir = filepath.Dir(dbPath)
+		}
+		_, err = writeOrcaCarryID(ctx, orcaDir, cwd, c.Title, items, now, c.Last, id, true)
 	}
 	if err != nil {
 		return result, false, err
@@ -151,6 +182,17 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		next.Fingerprint = written.Fingerprint()
 	}
 	return result, false, saveBatchImportReceipt(save, next)
+}
+
+func batchTargetPathExists(target, path string) bool {
+	if path == "" {
+		return false
+	}
+	if target == "orca" {
+		return orcaSessionExists(path)
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 func projectBatchParts(parts []Part) []Part {
