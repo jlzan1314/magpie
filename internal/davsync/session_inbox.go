@@ -125,7 +125,7 @@ func receiveSessionBackups(ctx context.Context, c Config, p SessionPreferences) 
 					break
 				}
 				t := h.Threads[key]
-				if receipts.Entries[t.Revision] {
+				if isOwnSessionThread(t, own, host) || receipts.Entries[t.Revision] {
 					continue
 				}
 				entry, e := cur.readThread(ctx, t)
@@ -225,4 +225,11 @@ func receiveSessionBackups(ctx context.Context, c Config, p SessionPreferences) 
 		problems = append(problems, e)
 	}
 	return imported, errors.Join(problems...)
+}
+
+func isOwnSessionThread(t currentThread, own, host string) bool {
+	if t.Origin != "" {
+		return t.Origin == own
+	}
+	return t.Device != "" && t.Device == host
 }

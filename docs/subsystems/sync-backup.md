@@ -327,14 +327,16 @@ are created on demand and searched within the selected backup. Refresh and
 close cancel outstanding listing requests.
 
 **Import remote sessions into selected agents on WebDAV sync** applies
-revisions on subsequent syncs. Automatic import and **Merge and apply**
-select up to 200 shared conversations by last activity, using creation time
-when last activity is unavailable. Automatic import skips received revisions
-within that window. Sessions outside the window stay in WebDAV and in any
-agent that already imported them. Explicit recovery can still read older
-conversations. On servers with only legacy batch backups, automatic import
-uses the newest backup collections and their stored entry order to select up
-to 200 distinct transcripts.
+revisions from other devices on subsequent syncs. Automatic import and
+**Merge and apply** select up to 200 shared conversations by last activity,
+using creation time when last activity is unavailable. Automatic import skips
+revisions originated by this device (matching its device ID, or hostname when
+origin is absent) without downloading or overwriting local sessions, and skips
+previously received revisions within that window. Sessions outside the window
+stay in WebDAV and in any agent that already imported them. Explicit recovery
+can still read older conversations. On servers with only legacy batch backups,
+automatic import uses the newest backup collections and their stored entry
+order to select up to 200 distinct transcripts.
 
 Codex and Claude Code imports retain the
 original creation timestamp and reuse their previously imported session ID.
@@ -344,17 +346,19 @@ and existing matched sessions keep their project directory when available.
 An individual CLI batch import supports an explicit project override.
 The backup picker can still restore earlier snapshots.
 
-When the local-change guard would reject an incoming revision, a transcript
-that is already the local conversation's prefix is skipped without marking
-the local continuation as uploaded. An incoming transcript containing the
-entire local conversation can advance it even when its activity time is older.
-Both comparisons accept the original portable parts or their native text
-projection. A conflicting rewrite still fails the local-change guard and names
-the destination session ID. Rewrites already accepted by the guard retain their
-existing behavior, including intentional truncation.
-`TestBatchApplyLocalContinuation` covers these cases for Codex and Claude Code.
-`TestSessionImportKeepsNativeContinuationForNextUpload` verifies that a skipped
-Codex continuation reaches WebDAV on the next upload without a duplicate import.
+When applying a revision over an existing local session, an untouched imported
+copy accepts any newer or rewritten revision, including intentional truncation.
+Native local sessions and locally modified imported copies are compared
+automatically by content (matching both original portable parts and native text
+projections on both sides): an equivalent or prefix remote revision is skipped
+without overwriting or marking the local continuation as uploaded, a strict
+remote continuation advances the session in place even when its activity time
+is older, and a genuine divergence fails the local-change guard and names the
+destination session ID. `TestBatchApplyLocalContinuation` and
+`TestBatchApplyNativeProjectedComparison` cover these cases for Codex and
+Claude Code. `TestSessionImportKeepsNativeContinuationForNextUpload` and
+`TestSessionAutoImportSkipsOwnDeviceRevisions` verify own-device skipping and
+peer continuation sync over WebDAV.
 
 ```sh
 magpie webdav sessions list
