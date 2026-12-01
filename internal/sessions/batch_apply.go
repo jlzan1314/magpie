@@ -59,12 +59,7 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 	ref := BatchSource{Agent: target, ID: id}
 	saved, managed := findBatchImport(native)
 	items := batchCarryItems(c.Parts)
-	var projected BatchConversation
-	for _, item := range items {
-		if strings.TrimSpace(item.Text) != "" {
-			projected.Parts = append(projected.Parts, textPart(item.Kind, item.Text))
-		}
-	}
+	projected := BatchConversation{Parts: projectBatchParts(c.Parts)}
 	next := batchImportReceipt{CarryResult: result, Identity: identity, Title: c.Title, Start: c.Start, Fingerprint: projected.Fingerprint()}
 	fi, err := os.Lstat(path)
 	exists := err == nil
@@ -97,12 +92,16 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		if fingerprint == next.Fingerprint {
 			return result, true, saveBatchImportReceipt(save, next)
 		}
+		currentProjected := projectBatchParts(current.Parts)
+		if fingerprint == c.Fingerprint() || batchPartsEquivalent(currentProjected, projected.Parts) {
+			return result, true, nil
+		}
 		settled := managed && (saved.Fingerprint == fingerprint || saved.NextFingerprint == fingerprint)
-		if !settled && (old.fingerprint != fingerprint || c.Last.Before(old.Last)) {
-			if batchPartsExtend(current.Parts, c.Parts) || batchPartsExtend(current.Parts, projected.Parts) {
+		if !settled {
+			if batchConversationCovers(current.Parts, currentProjected, c.Parts, projected.Parts) {
 				return result, true, nil
 			}
-			if !batchPartsExtend(c.Parts, current.Parts) && !batchPartsExtend(projected.Parts, current.Parts) {
+			if !batchConversationCovers(c.Parts, projected.Parts, current.Parts, currentProjected) {
 				return result, false, fmt.Errorf("session %s has conflicting local changes; sync them before applying another revision", id)
 			}
 		}
@@ -152,6 +151,31 @@ func applyBatchConversation(ctx context.Context, c BatchConversation, target, cw
 		next.Fingerprint = written.Fingerprint()
 	}
 	return result, false, saveBatchImportReceipt(save, next)
+}
+
+func projectBatchParts(parts []Part) []Part {
+	var projected []Part
+	for _, item := range batchCarryItems(parts) {
+		if strings.TrimSpace(item.Text) == "" {
+			continue
+		}
+		p := textPart(item.Kind, item.Text)
+		if p.Kind == "context" {
+			continue
+		}
+		projected = append(projected, p)
+	}
+	return projected
+}
+
+func batchPartsEquivalent(a, b []Part) bool {
+	return len(a) > 0 && slices.Equal(a, b)
+}
+
+func batchConversationCovers(a, aProjected, b, bProjected []Part) bool {
+	return batchPartsExtend(a, b) ||
+		batchPartsExtend(a, bProjected) ||
+		batchPartsExtend(aProjected, bProjected)
 }
 
 func batchPartsExtend(parts, prefix []Part) bool {
