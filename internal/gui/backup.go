@@ -252,7 +252,9 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 		case "session-candidates":
 			prefs, err := davsync.LoadSessionPreferences()
 			candidates := map[string]any{
-				"targets": sessions.BatchImportTargets(), "preferences": prefs,
+				"targets":     sessions.BatchImportTargets(),
+				"installed":   davsync.InstalledBatchTargets(),
+				"preferences": prefs,
 			}
 			if err != nil {
 				candidates["preferencesError"] = err.Error()

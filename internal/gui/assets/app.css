@@ -5820,6 +5820,9 @@ body.linux .action-confirm::backdrop { -webkit-backdrop-filter: none; backdrop-f
 
 .session-batch-form > label { overflow-wrap: anywhere; }
 .session-batch-choice > input { flex: none; }
+.editor label.tick.disabled { color: var(--faint); opacity: .55; cursor: not-allowed; }
+.editor label.tick.disabled input { cursor: not-allowed; }
+.session-batch-uninstalled { font-size: 11px; color: var(--faint); }
 .session-batch-choice > span,
 .session-batch-form code,
 .session-batch-error {

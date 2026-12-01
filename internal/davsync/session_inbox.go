@@ -61,6 +61,10 @@ func receiveSessionBackups(ctx context.Context, c Config, p SessionPreferences) 
 	if err := sessions.CheckBatchTargets(targets, ""); err != nil {
 		return 0, err
 	}
+	targets = filterInstalledBatchTargets(targets)
+	if len(targets) == 0 {
+		return 0, nil
+	}
 	own, err := sessionDeviceID()
 	if err != nil {
 		return 0, err

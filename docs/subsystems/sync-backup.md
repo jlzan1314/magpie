@@ -354,23 +354,35 @@ projections on both sides): an equivalent or prefix remote revision is skipped
 without overwriting or marking the local continuation as uploaded, a strict
 remote continuation advances the session in place even when its activity time
 is older, and a genuine divergence fails the local-change guard and names the
-destination session ID. `TestBatchApplyLocalContinuation` and
-`TestBatchApplyNativeProjectedComparison` cover these cases for Codex and
-Claude Code. `TestSessionImportKeepsNativeContinuationForNextUpload` and
+destination session ID. `BatchImportTargets` supports `claude`, `codex`,
+`antigravity` (Antigravity desktop app SQLite conversation DB, summary DB,
+FTS/hub summaries, annotations and brain transcript), and `orca` (Orca
+`agent-session-domain.db` structured session records/journal items plus backing
+Codex rollout in Orca's managed runtime home). All targets are opt-in per
+device (none are selected until checked), and `InstalledBatchTargets` checks
+whether each target is actually installed locally: uninstalled targets appear
+grayed out and disabled in Settings, are rejected on explicit selection/import,
+and are skipped during automatic WebDAV import. Active/running sessions in
+Antigravity (`CASCADE_RUN_STATUS_RUNNING`) and Orca (`lease.claimStatus=live`)
+are never overwritten. `TestBatchApplyLocalContinuation`,
+`TestBatchApplyNativeProjectedComparison`,
+`TestBatchImportAntigravityRoundTripAndConflictGuards`, and
+`TestBatchImportOrcaRoundTripAndConflictGuards` cover these cases across all
+four targets. `TestSessionImportKeepsNativeContinuationForNextUpload` and
 `TestSessionAutoImportSkipsOwnDeviceRevisions` verify own-device skipping and
 peer continuation sync over WebDAV.
 
 ```sh
 magpie webdav sessions list
 magpie webdav sessions backups
-magpie webdav sessions auto-import --to codex
+magpie webdav sessions auto-import --to codex,claude,antigravity,orca
 magpie webdav sessions auto-import off
 magpie webdav sessions sync
 magpie webdav sessions delete <backup-id> local
 magpie webdav sessions delete <backup-id> webdav
-magpie webdav sessions batch --all --to codex,claude
+magpie webdav sessions batch --all --to codex,claude,antigravity,orca
 magpie webdav sessions batch --source codex:<id> --source opencode:<id>
-magpie webdav sessions batch --backup <backup-id> --to codex,claude --cwd /path/to/project
+magpie webdav sessions batch --backup <backup-id> --to codex,claude,antigravity,orca --cwd /path/to/project
 ```
 
 `TestSessionBatch` covers cross-agent deduplication, replacement and repeated

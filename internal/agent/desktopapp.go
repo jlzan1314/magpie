@@ -172,6 +172,9 @@ var desktopApps = map[string]desktopApp{
 	"nowledge-mem": {id: "co.nowledge.mem.desktop", names: []string{"Nowledge Mem.app"}},
 	"codebuddy": {id: "com.tencent.codebuddy", names: []string{"CodeBuddy.app"},
 		more: []desktopApp{{id: "com.tencent.codebuddycn", names: []string{"CodeBuddy CN.app"}}}},
+	// Orca (com.stablyai.orca): Orca.app on macOS, Orca.exe on Windows.
+	"orca": {id: "com.stablyai.orca", names: []string{"Orca.app"}, win: filepath.Join("orca", "Orca.exe"),
+		more: []desktopApp{{win: filepath.Join("Orca", "Orca.exe")}}},
 }
 
 // appFolders are where apps are installed; a var so tests can point it

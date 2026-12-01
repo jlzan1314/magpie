@@ -51,6 +51,7 @@ var skillsCounted = map[string]struct {
 	"cursor":       {none: "selected skills live in selectedContext; needs a signed-in Cursor for a real session"},
 	"agy":          {none: "skill_lookup's keys are not known from a real session"},
 	"antigravity":  {none: "its steps' payloads are encrypted at rest; only the usage in steps.metadata is read"},
+	"orca":         {none: "Orca wraps provider sessions (Codex/Claude); skills are counted on the underlying provider transcripts"},
 	"minimax-code": {none: "calls only: no Sessions summaries"},
 	"devin":        {none: "calls only (Usage): no Sessions summaries"},
 	"gemini":       {none: "calls only: no Sessions summaries"},

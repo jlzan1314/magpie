@@ -322,7 +322,7 @@ func combineBatchSources(keep, also BatchConversation) BatchConversation {
 }
 
 // BatchImportTargets are the formats Magpie can write as native sessions.
-func BatchImportTargets() []string { return []string{"claude", "codex"} }
+func BatchImportTargets() []string { return []string{"claude", "codex", "antigravity", "orca"} }
 
 type BatchImport struct {
 	Agent    string `json:"agent"`
@@ -605,7 +605,7 @@ func importBatchConversation(c BatchConversation, target, cwd string) (CarryResu
 	defer unlock()
 	var r CarryResult
 	if raw, err := os.ReadFile(save); err == nil && json.Unmarshal(raw, &r) == nil {
-		if fi, err := os.Stat(r.Path); err == nil && fi.Mode().IsRegular() {
+		if batchTargetPathExists(target, r.Path) {
 			return r, true, nil
 		}
 	}
@@ -620,6 +620,12 @@ func importBatchConversation(c BatchConversation, target, cwd string) (CarryResu
 		r, err = writeClaudeCarryID(cwd, items, now, id)
 	case "codex":
 		r, err = writeCodexCarryID(CodexDir(), cwd, items, now, id)
+	case "antigravity":
+		r, err = writeAntigravityCarryID(context.Background(), AntigravityAppDir(), cwd, c.Title, items, now, c.Last, id, false)
+	case "orca":
+		r, err = writeOrcaCarryID(context.Background(), OrcaDir(), cwd, c.Title, items, now, c.Last, id, false)
+	default:
+		err = fmt.Errorf("native session import is unavailable for %s", target)
 	}
 	already := false
 	if errors.Is(err, fs.ErrExist) {
