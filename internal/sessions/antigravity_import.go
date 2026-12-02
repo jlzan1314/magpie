@@ -160,7 +160,7 @@ func writeAntigravityCarryID(ctx context.Context, dir, cwd, titleStr string, ite
 		end = now
 	}
 	wsURI := antigravityFileURI(cwd)
-	projectID := antigravityResolveProjectID(sumPath, wsURI)
+	projectID := antigravityResolveProjectID(dir, sumPath, wsURI)
 	if projectID == "" {
 		projectID = "outside-of-project"
 	}
@@ -185,7 +185,7 @@ func writeAntigravityCarryID(ctx context.Context, dir, cwd, titleStr string, ite
 	}
 
 	tmeta := encodeAntigravityTrajectoryMeta(id, wsURI, projectID, now)
-	steps, transcriptLines, userBody, agentBody, userOffsets, agentOffsets, lastUserAt, lastStepAt := buildAntigravitySteps(id, trajID, items, now, end)
+	steps, transcriptLines, userBody, agentBody, userOffsets, agentOffsets, lastUserAt, lastStepAt, lastUserIdx := buildAntigravitySteps(id, trajID, items, now, end)
 	if lastStepAt.After(end) {
 		end = lastStepAt
 	}
@@ -196,6 +196,11 @@ func writeAntigravityCarryID(ctx context.Context, dir, cwd, titleStr string, ite
 	// Write conversations/<id>.db
 	if err := writeAntigravityConversationDB(ctx, dbPath, trajID, id, tmeta, steps); err != nil {
 		return CarryResult{}, err
+	}
+	// Preserve conversation recency on the SQLite file mtime so Antigravity's
+	// directory listing sorts imported conversations chronologically.
+	if !end.IsZero() {
+		_ = os.Chtimes(dbPath, end, end)
 	}
 
 	// Write brain/<id>/.system_generated/logs/transcript_full.jsonl and transcript.jsonl
@@ -219,28 +224,29 @@ func writeAntigravityCarryID(ctx context.Context, dir, cwd, titleStr string, ite
 	}
 
 	// Upsert conversation_summaries.db and agyhub_summaries_proto.pb
-	rawSummary := encodeAntigravityRawSummary(convTitle, len(steps), trajID, wsURI, now, lastUserAt, end, tmeta)
+	rawSummary := encodeAntigravityRawSummary(convTitle, len(steps), lastUserIdx, trajID, wsURI, now, lastUserAt, end, tmeta)
 	wsName := filepath.Base(filepath.Clean(cwd))
 	if wsName == "." || wsName == string(filepath.Separator) {
 		wsName = ""
 	}
 	if err := upsertAntigravitySummaryDB(ctx, sumPath, antigravitySummaryRecord{
-		ConversationID: id,
-		Title:          convTitle,
-		Preview:        preview,
-		StepCount:      len(steps),
-		LastModified:   end,
-		LastUserInput:  lastUserAt,
-		LastStepAt:     lastStepAt,
-		WorkspaceURI:   wsURI,
-		WorkspaceName:  wsName,
-		ProjectID:      projectID,
-		AppDataDir:     filepath.Base(dir),
-		RawSummary:     rawSummary,
-		UserBody:       userBody,
-		AgentBody:      agentBody,
-		UserOffsets:    userOffsets,
-		AgentOffsets:   agentOffsets,
+		ConversationID:    id,
+		Title:             convTitle,
+		Preview:           preview,
+		StepCount:         len(steps),
+		LastModified:      end,
+		LastUserInput:     lastUserAt,
+		LastUserStepIndex: lastUserIdx,
+		LastStepAt:        lastStepAt,
+		WorkspaceURI:      wsURI,
+		WorkspaceName:     wsName,
+		ProjectID:         projectID,
+		AppDataDir:        filepath.Base(dir),
+		RawSummary:        rawSummary,
+		UserBody:          userBody,
+		AgentBody:         agentBody,
+		UserOffsets:       userOffsets,
+		AgentOffsets:      agentOffsets,
 	}); err != nil {
 		return CarryResult{}, err
 	}
@@ -261,22 +267,23 @@ type antigravityStepRow struct {
 }
 
 type antigravitySummaryRecord struct {
-	ConversationID string
-	Title          string
-	Preview        string
-	StepCount      int
-	LastModified   time.Time
-	LastUserInput  time.Time
-	LastStepAt     time.Time
-	WorkspaceURI   string
-	WorkspaceName  string
-	ProjectID      string
-	AppDataDir     string
-	RawSummary     []byte
-	UserBody       string
-	AgentBody      string
-	UserOffsets    string
-	AgentOffsets   string
+	ConversationID    string
+	Title             string
+	Preview           string
+	StepCount         int
+	LastModified      time.Time
+	LastUserInput     time.Time
+	LastUserStepIndex int
+	LastStepAt        time.Time
+	WorkspaceURI      string
+	WorkspaceName     string
+	ProjectID         string
+	AppDataDir        string
+	RawSummary        []byte
+	UserBody          string
+	AgentBody         string
+	UserOffsets       string
+	AgentOffsets      string
 }
 
 func buildAntigravitySteps(id, trajID string, items []carryItem, start, end time.Time) (
@@ -285,9 +292,11 @@ func buildAntigravitySteps(id, trajID string, items []carryItem, start, end time
 	userBody, agentBody string,
 	userOffsets, agentOffsets string,
 	lastUserAt, lastStepAt time.Time,
+	lastUserIdx int,
 ) {
 	var uBuf, aBuf strings.Builder
 	var uOff, aOff [][2]int
+	lastUserIdx = -1
 
 	for i, it := range items {
 		text := strings.TrimSpace(it.Text)
@@ -310,6 +319,7 @@ func buildAntigravitySteps(id, trajID string, items []carryItem, start, end time
 
 		if it.Kind == "user" {
 			lastUserAt = stepAt
+			lastUserIdx = stepIdx
 			ref := append(agPBBytes(1, []byte(trajID)), agPBBytes(4, []byte(id))...)
 			var meta []byte
 			meta = append(meta, agPBBytes(1, agPBTimestamp(stepAt))...)
@@ -409,7 +419,7 @@ func buildAntigravitySteps(id, trajID string, items []carryItem, start, end time
 
 	uOffJSON, _ := json.Marshal(uOff)
 	aOffJSON, _ := json.Marshal(aOff)
-	return steps, transcript, uBuf.String(), aBuf.String(), string(uOffJSON), string(aOffJSON), lastUserAt, lastStepAt
+	return steps, transcript, uBuf.String(), aBuf.String(), string(uOffJSON), string(aOffJSON), lastUserAt, lastStepAt, lastUserIdx
 }
 
 func writeAntigravityConversationDB(ctx context.Context, dbPath, trajID, cascadeID string, tmeta []byte, steps []antigravityStepRow) error {
@@ -450,7 +460,16 @@ func writeAntigravityConversationDB(ctx context.Context, dbPath, trajID, cascade
 			return err
 		}
 	}
-	return tx.Commit()
+	// Antigravity's language server checks PRAGMA user_version >= 1 when opening
+	// conversations/<id>.db and skips databases at version 0 as uninitialized.
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return nil
 }
 
 func upsertAntigravitySummaryDB(ctx context.Context, sumPath string, rec antigravitySummaryRecord) error {
@@ -481,7 +500,7 @@ INSERT INTO conversation_summaries (
 	parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
 	not_fully_idle, killed, last_user_input_time, last_user_input_step_index,
 	app_data_dir, raw_summary, group_id
-) VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', ?, '', '', 0, '', '', 0, 0, ?, -1, ?, ?, '')
+) VALUES (?, ?, ?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', '', ?, '', '', 0, '', '', 0, 0, ?, ?, ?, ?, '')
 ON CONFLICT(conversation_id) DO UPDATE SET
 	title = excluded.title,
 	preview = excluded.preview,
@@ -491,10 +510,11 @@ ON CONFLICT(conversation_id) DO UPDATE SET
 	status = excluded.status,
 	project_id = CASE WHEN conversation_summaries.project_id != '' AND conversation_summaries.project_id != 'outside-of-project' THEN conversation_summaries.project_id ELSE excluded.project_id END,
 	last_user_input_time = excluded.last_user_input_time,
+	last_user_input_step_index = excluded.last_user_input_step_index,
 	app_data_dir = CASE WHEN conversation_summaries.app_data_dir != '' THEN conversation_summaries.app_data_dir ELSE excluded.app_data_dir END,
 	raw_summary = excluded.raw_summary`,
 		rec.ConversationID, rec.Title, rec.Preview, rec.StepCount, modStr,
-		string(wsJSON), rec.ProjectID, userStr, rec.AppDataDir, rec.RawSummary,
+		string(wsJSON), rec.ProjectID, userStr, rec.LastUserStepIndex, rec.AppDataDir, rec.RawSummary,
 	); err != nil {
 		return err
 	}
@@ -602,8 +622,15 @@ func antigravityExistingTrajectoryID(dbPath string) string {
 	return strings.TrimSpace(tid)
 }
 
-func antigravityResolveProjectID(sumPath, wsURI string) string {
-	if !fileExists(sumPath) || wsURI == "" {
+func antigravityResolveProjectID(dir, sumPath, wsURI string) string {
+	if wsURI == "" {
+		return ""
+	}
+	wantPath := strings.TrimRight(strings.TrimPrefix(wsURI, "file://"), "/")
+	if pid := antigravityResolveProjectIDFromConfig(filepath.Join(filepath.Dir(dir), "config", "projects"), wsURI, wantPath); pid != "" {
+		return pid
+	}
+	if !fileExists(sumPath) {
 		return ""
 	}
 	db, done, err := openAppStore(sumPath)
@@ -616,8 +643,8 @@ func antigravityResolveProjectID(sumPath, wsURI string) string {
 		return ""
 	}
 	defer rows.Close()
-	wantPath := strings.TrimRight(strings.TrimPrefix(wsURI, "file://"), "/")
 	var fallback string
+	var fallbackLen int
 	for rows.Next() {
 		var pid, urisRaw string
 		if rows.Scan(&pid, &urisRaw) != nil || pid == "" {
@@ -632,8 +659,54 @@ func antigravityResolveProjectID(sumPath, wsURI string) string {
 				return pid
 			}
 			p := strings.TrimRight(strings.TrimPrefix(u, "file://"), "/")
-			if p != "" && (wantPath == p || strings.HasPrefix(wantPath, p+"/")) {
+			if p != "" && (wantPath == p || strings.HasPrefix(wantPath, p+"/")) && len(p) > fallbackLen {
 				fallback = pid
+				fallbackLen = len(p)
+			}
+		}
+	}
+	return fallback
+}
+
+func antigravityResolveProjectIDFromConfig(projectsDir, wsURI, wantPath string) string {
+	entries, err := os.ReadDir(projectsDir)
+	if err != nil {
+		return ""
+	}
+	var fallback string
+	var fallbackLen int
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(projectsDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var proj struct {
+			ID               string `json:"id"`
+			ProjectResources struct {
+				Resources []struct {
+					FolderURI string `json:"folderUri"`
+				} `json:"resources"`
+			} `json:"projectResources"`
+		}
+		if json.Unmarshal(raw, &proj) != nil || strings.TrimSpace(proj.ID) == "" {
+			continue
+		}
+		pid := strings.TrimSpace(proj.ID)
+		for _, res := range proj.ProjectResources.Resources {
+			u := strings.TrimSpace(res.FolderURI)
+			if u == "" {
+				continue
+			}
+			if u == wsURI {
+				return pid
+			}
+			p := strings.TrimRight(strings.TrimPrefix(u, "file://"), "/")
+			if p != "" && (wantPath == p || strings.HasPrefix(wantPath, p+"/")) && len(p) > fallbackLen {
+				fallback = pid
+				fallbackLen = len(p)
 			}
 		}
 	}
@@ -668,7 +741,7 @@ func encodeAntigravityTrajectoryMeta(cascadeID, wsURI, projectID string, created
 	return b
 }
 
-func encodeAntigravityRawSummary(convTitle string, stepCount int, trajID, wsURI string, createdAt, lastUserAt, lastModAt time.Time, tmeta []byte) []byte {
+func encodeAntigravityRawSummary(convTitle string, stepCount, lastUserIdx int, trajID, wsURI string, createdAt, lastUserAt, lastModAt time.Time, tmeta []byte) []byte {
 	wsMsg := append(agPBBytes(1, []byte(wsURI)), agPBBytes(3, nil)...)
 	titleMeta := append(agPBBytes(1, []byte(convTitle)), agPBBytes(7, agPBTimestamp(lastModAt))...)
 	var b []byte
@@ -681,7 +754,9 @@ func encodeAntigravityRawSummary(convTitle string, stepCount int, trajID, wsURI 
 	b = append(b, agPBBytes(9, wsMsg)...)
 	b = append(b, agPBBytes(10, agPBTimestamp(lastUserAt))...)
 	b = append(b, agPBBytes(15, titleMeta)...)
-	b = append(b, agPBVarint(16, 0)...)
+	if lastUserIdx >= 0 {
+		b = append(b, agPBVarint(16, uint64(lastUserIdx))...)
+	}
 	b = append(b, agPBBytes(17, tmeta)...)
 	b = append(b, agPBVarint(22, 4)...)
 	b = append(b, agPBVarint(28, 4)...)

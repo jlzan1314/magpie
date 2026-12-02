@@ -83,10 +83,23 @@ INSERT INTO conversation_summaries (
 		t.Fatal("expected non-empty Antigravity session ID")
 	}
 
-	// Verify DB files, summary row, project_id inheritance, FTS, hub proto, and annotations
+	// Verify DB files, PRAGMA user_version=1, summary row, project_id inheritance, FTS, hub proto, and annotations
 	dbPath := antigravitySessionPath(agDir, id)
 	if !fileExists(dbPath) {
 		t.Fatalf("missing Antigravity conversation DB at %s", dbPath)
+	}
+	cdb, err := openWriteSQLite(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userVer int
+	if err := cdb.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil || userVer != 1 {
+		cdb.Close()
+		t.Fatalf("expected Antigravity conversation DB user_version=1, got %d (err=%v)", userVer, err)
+	}
+	cdb.Close()
+	if info, err := os.Stat(dbPath); err != nil || !info.ModTime().UTC().Equal(conv.Last.UTC()) {
+		t.Fatalf("expected conversation DB mtime %v, got %v (err=%v)", conv.Last.UTC(), info.ModTime().UTC(), err)
 	}
 	if !fileExists(filepath.Join(agDir, "annotations", id+".pbtxt")) {
 		t.Fatal("missing Antigravity annotation pbtxt")
@@ -101,14 +114,14 @@ INSERT INTO conversation_summaries (
 		t.Fatal(err)
 	}
 	var gotTitle, gotProj, gotStatus string
-	var gotSteps int
+	var gotSteps, gotLastUserIdx int
 	var gotRaw []byte
-	if err := sdb.QueryRow(`SELECT title, project_id, status, step_count, raw_summary FROM conversation_summaries WHERE conversation_id = ?`, id).
-		Scan(&gotTitle, &gotProj, &gotStatus, &gotSteps, &gotRaw); err != nil {
+	if err := sdb.QueryRow(`SELECT title, project_id, status, step_count, last_user_input_step_index, raw_summary FROM conversation_summaries WHERE conversation_id = ?`, id).
+		Scan(&gotTitle, &gotProj, &gotStatus, &gotSteps, &gotLastUserIdx, &gotRaw); err != nil {
 		t.Fatalf("summary row lookup failed: %v", err)
 	}
-	if gotTitle != "Antigravity sync test" || gotProj != "proj-demo-123" || gotStatus != "CASCADE_RUN_STATUS_IDLE" || gotSteps != 2 || len(gotRaw) == 0 {
-		t.Fatalf("unexpected summary row: title=%q proj=%q status=%q steps=%d raw=%d", gotTitle, gotProj, gotStatus, gotSteps, len(gotRaw))
+	if gotTitle != "Antigravity sync test" || gotProj != "proj-demo-123" || gotStatus != "CASCADE_RUN_STATUS_IDLE" || gotSteps != 2 || gotLastUserIdx != 0 || len(gotRaw) == 0 {
+		t.Fatalf("unexpected summary row: title=%q proj=%q status=%q steps=%d lastUserIdx=%d raw=%d", gotTitle, gotProj, gotStatus, gotSteps, gotLastUserIdx, len(gotRaw))
 	}
 	var ftsCount int
 	if err := sdb.QueryRow(`SELECT COUNT(*) FROM conversations_fts WHERE conversation_id = ?`, id).Scan(&ftsCount); err != nil || ftsCount != 2 {
@@ -180,6 +193,15 @@ INSERT INTO conversation_summaries (
 	if err != nil || len(tr2.Parts) != 4 {
 		t.Fatalf("expected 4 parts after continuation, got %+v err=%v", tr2.Parts, err)
 	}
+	sdb, err = openWriteSQLite(sumPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdb.QueryRow(`SELECT last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?`, id).Scan(&gotLastUserIdx); err != nil || gotLastUserIdx != 2 {
+		sdb.Close()
+		t.Fatalf("expected last_user_input_step_index=2 after continuation, got %d (err=%v)", gotLastUserIdx, err)
+	}
+	sdb.Close()
 
 	// 4. Refuse to overwrite if Antigravity marks the conversation as RUNNING
 	sdb, err = openWriteSQLite(sumPath)
@@ -197,6 +219,51 @@ INSERT INTO conversation_summaries (
 	if err != nil || len(res4) != 1 || !strings.Contains(res4[0].Error, "currently running") {
 		t.Fatalf("expected running guard error, got %+v err=%v", res4, err)
 	}
+
+	// 5. Resolve project_id from ~/.gemini/config/projects/*.json when no summary exists yet
+	cfgProjDir := filepath.Join(filepath.Dir(agDir), "config", "projects")
+	if err := os.MkdirAll(cfgProjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgWorkspace := filepath.Join(home, "cfg-projects")
+	cfgSubdir := filepath.Join(cfgWorkspace, "service-a")
+	if err := os.MkdirAll(cfgSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projJSON, _ := json.Marshal(map[string]any{
+		"id": "proj-from-config-456",
+		"projectResources": map[string]any{
+			"resources": []map[string]string{{"folderUri": antigravityFileURI(cfgWorkspace)}},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(cfgProjDir, "proj-from-config-456.json"), projJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	convCfg := BatchConversation{
+		Sources: []BatchSource{{Agent: "codex", ID: "019a0000-0000-7000-8000-000000000099"}},
+		Title:   "Config project lookup",
+		Cwd:     cfgSubdir,
+		Start:   start,
+		Last:    start.Add(time.Minute),
+		Parts: []Part{
+			{Role: "user", Kind: "text", Text: "Check config project matching"},
+			{Role: "assistant", Kind: "text", Text: "Matched from config/projects."},
+		},
+	}
+	resCfg, err := ApplyBatch(context.Background(), []BatchConversation{convCfg}, []string{"antigravity"}, cfgSubdir)
+	if err != nil || len(resCfg) != 1 || resCfg[0].Error != "" {
+		t.Fatalf("ApplyBatch config project failed: %+v err=%v", resCfg, err)
+	}
+	sdb, err = openWriteSQLite(sumPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfgProj string
+	if err := sdb.QueryRow(`SELECT project_id FROM conversation_summaries WHERE conversation_id = ?`, resCfg[0].Session).Scan(&cfgProj); err != nil || cfgProj != "proj-from-config-456" {
+		sdb.Close()
+		t.Fatalf("expected project_id from config/projects JSON, got %q (err=%v)", cfgProj, err)
+	}
+	sdb.Close()
 }
 
 func TestBatchImportOrcaRoundTripAndConflictGuards(t *testing.T) {
